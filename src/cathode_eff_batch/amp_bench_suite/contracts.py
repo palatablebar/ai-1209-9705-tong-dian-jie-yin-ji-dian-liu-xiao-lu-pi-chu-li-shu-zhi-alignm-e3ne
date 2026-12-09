@@ -40,6 +40,11 @@ class BenchReport:
     scale_ratio: float
     linear_ok: bool
     five_way_max_diff: float
+    chain_elapsed_ms: float
+    chain_peak_kib: float
+    chain_scale_ratio: float
+    chain_linear_ok: bool
+    chain_alignment_max_diff: float
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize benchmark report to dictionary."""
@@ -53,7 +58,32 @@ class BenchReport:
             "scale_ratio": round(self.scale_ratio, 3),
             "linear_ok": self.linear_ok,
             "five_way_max_diff": self.five_way_max_diff,
+            "chain_elapsed_ms": round(self.chain_elapsed_ms, 3),
+            "chain_peak_kib": round(self.chain_peak_kib, 2),
+            "chain_scale_ratio": round(self.chain_scale_ratio, 3),
+            "chain_linear_ok": self.chain_linear_ok,
+            "chain_alignment_max_diff": self.chain_alignment_max_diff,
         }
+
+
+@dataclass(frozen=True)
+class ChainAlignmentReport:
+    """Segmented chain continuation versus full-shift single-shot alignment proof."""
+
+    item_count: int
+    segment_count: int
+    valid_count: int
+    dedup_dropped: int
+    chain_weight_diff: float
+    chain_stats_diff: float
+    direct_weight_diff: float
+    direct_stats_diff: float
+    tolerance: float
+    passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize chain alignment report to dictionary."""
+        return asdict(self)
 
 
 @dataclass(frozen=True)

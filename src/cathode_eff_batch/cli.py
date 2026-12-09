@@ -102,7 +102,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         suite = AmpBenchSuiteService()
         report = suite.run_linear_bench(items=args.items, batch_size=args.batch_size)
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
-        return 0 if report.linear_ok else 1
+        return 0 if (report.linear_ok and report.chain_linear_ok) else 1
 
     if args.command in {"fault-replay", "fuzz"}:
         suite = AmpBenchSuiteService()

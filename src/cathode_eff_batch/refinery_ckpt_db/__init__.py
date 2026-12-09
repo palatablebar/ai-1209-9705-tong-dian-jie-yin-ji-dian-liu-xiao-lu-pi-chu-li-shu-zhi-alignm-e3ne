@@ -3,6 +3,10 @@
 from .contracts import (
     DEFAULT_WEIGHTS,
     BatchCommitRecord,
+    ChainConflictError,
+    ChainIncompleteError,
+    ChainNotFoundError,
+    ChainSegmentRecord,
     CheckpointSnapshot,
     IdempotencyConflictError,
     LedgerState,
@@ -11,6 +15,7 @@ from .contracts import (
     PolicyVersion,
     QuarantineEventRecord,
     RollbackResult,
+    ShiftChainRecord,
     StalePolicyError,
 )
 from .service import RefineryCheckpointDB
@@ -18,6 +23,10 @@ from .service import RefineryCheckpointDB
 __all__ = [
     "DEFAULT_WEIGHTS",
     "BatchCommitRecord",
+    "ChainConflictError",
+    "ChainIncompleteError",
+    "ChainNotFoundError",
+    "ChainSegmentRecord",
     "CheckpointSnapshot",
     "IdempotencyConflictError",
     "LedgerState",
@@ -27,5 +36,6 @@ __all__ = [
     "QuarantineEventRecord",
     "RefineryCheckpointDB",
     "RollbackResult",
+    "ShiftChainRecord",
     "StalePolicyError",
 ]

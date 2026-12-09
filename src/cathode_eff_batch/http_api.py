@@ -7,10 +7,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from cathode_eff_batch.cathode_reconciler import CathodeReconcilerService
 from cathode_eff_batch.refinery_ckpt_db import (
+    ChainConflictError,
+    ChainIncompleteError,
+    ChainNotFoundError,
     IdempotencyConflictError,
     OptimisticLockError,
     PolicyNotFoundError,
@@ -26,6 +29,10 @@ REGISTERED_ROUTES: tuple[str, ...] = (
     "POST /api/v1/cathode/batches",
     "POST /api/v1/cathode/policies/rollback",
     "GET /api/v1/cathode/audit",
+    "POST /api/v1/cathode/chains",
+    "GET /api/v1/cathode/chains/{chain_id}",
+    "POST /api/v1/cathode/chains/{chain_id}/segments",
+    "POST /api/v1/cathode/chains/{chain_id}/seal",
 )
 
 
@@ -83,6 +90,24 @@ class CathodeHTTPApp:
                 payload = self._parse_json_object(body)
                 return self._handle_post_rollback(payload)
 
+            parts = [seg for seg in path.split("/") if seg]
+            if len(parts) >= 4 and parts[:4] == ["api", "v1", "cathode", "chains"]:
+                if len(parts) == 4 and upper_method == "POST":
+                    payload = self._parse_json_object(body)
+                    return self._handle_open_chain(payload)
+                if len(parts) == 5 and upper_method == "GET":
+                    return int(HTTPStatus.OK), self.reconciler.preview_shift_chain(
+                        unquote(parts[4])
+                    ).to_dict()
+                if len(parts) == 6 and upper_method == "POST":
+                    chain_id = unquote(parts[4])
+                    if parts[5] == "segments":
+                        payload = self._parse_json_object(body)
+                        return self._handle_append_segment(chain_id, payload)
+                    if parts[5] == "seal":
+                        report = self.reconciler.seal_shift_chain(chain_id)
+                        return int(HTTPStatus.OK), report.to_dict()
+
             return int(HTTPStatus.NOT_FOUND), {
                 "error": "not_found",
                 "method": upper_method,
@@ -90,9 +115,10 @@ class CathodeHTTPApp:
             }
         except (IngestError, ValueError, TypeError, json.JSONDecodeError) as exc:
             return int(HTTPStatus.BAD_REQUEST), {"error": "bad_request", "detail": str(exc)}
-        except (OptimisticLockError, StalePolicyError, IdempotencyConflictError) as exc:
+        except (OptimisticLockError, StalePolicyError, IdempotencyConflictError,
+                ChainConflictError, ChainIncompleteError) as exc:
             return int(HTTPStatus.CONFLICT), {"error": "conflict", "detail": str(exc)}
-        except (PolicyNotFoundError, KeyError) as exc:
+        except (PolicyNotFoundError, ChainNotFoundError, KeyError) as exc:
             return int(HTTPStatus.NOT_FOUND), {"error": "not_found", "detail": str(exc)}
 
     def _handle_post_batch(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -140,9 +166,59 @@ class CathodeHTTPApp:
             "target_version": result.target_version,
             "rolled_back_versions": list(result.rolled_back_versions),
             "frozen_batch_ids": list(result.frozen_batch_ids),
+            "voided_chain_ids": list(result.voided_chain_ids),
             "restored_snapshot": result.restored_snapshot.to_dict(),
             "new_lock_rev": result.new_lock_rev,
         }
+
+    def _handle_open_chain(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        chain_id = payload.get("chain_id")
+        shift_id = payload.get("shift_id")
+        shift_seq = payload.get("shift_seq")
+        expected_banks = payload.get("expected_banks")
+        if not isinstance(chain_id, str) or not chain_id.strip():
+            raise ValueError("chain_id must be a non-empty string")
+        if not isinstance(shift_id, str) or not shift_id.strip():
+            raise ValueError("shift_id must be a non-empty string")
+        if isinstance(shift_seq, bool) or not isinstance(shift_seq, int) or shift_seq < 0:
+            raise ValueError("shift_seq must be a non-negative integer")
+        if not isinstance(expected_banks, list) or not expected_banks:
+            raise ValueError("expected_banks must be a non-empty JSON array of bank ids")
+        if not all(isinstance(b, str) and b.strip() for b in expected_banks):
+            raise ValueError("expected_banks must contain only non-empty strings")
+        batch_size = int(payload.get("batch_size", 16))
+        preview = self.reconciler.open_shift_chain(
+            chain_id=chain_id.strip(),
+            shift_id=shift_id.strip(),
+            shift_seq=shift_seq,
+            expected_banks=tuple(str(b).strip() for b in expected_banks),
+            batch_size=batch_size,
+        )
+        return int(HTTPStatus.OK), preview.to_dict()
+
+    def _handle_append_segment(
+        self, chain_id: str, payload: dict[str, Any]
+    ) -> tuple[int, dict[str, Any]]:
+        segment_id = payload.get("segment_id")
+        segment_seq = payload.get("segment_seq")
+        busbar_bank = payload.get("busbar_bank")
+        samples = payload.get("samples")
+        if not isinstance(segment_id, str) or not segment_id.strip():
+            raise ValueError("segment_id must be a non-empty string")
+        if isinstance(segment_seq, bool) or not isinstance(segment_seq, int) or segment_seq < 0:
+            raise ValueError("segment_seq must be a non-negative integer")
+        if not isinstance(busbar_bank, str) or not busbar_bank.strip():
+            raise ValueError("busbar_bank must be a non-empty string")
+        if not isinstance(samples, list):
+            raise ValueError("samples must be a JSON array")
+        outcome = self.reconciler.append_chain_segment(
+            chain_id=chain_id,
+            segment_id=segment_id.strip(),
+            segment_seq=segment_seq,
+            busbar_bank=busbar_bank.strip(),
+            raw_samples=samples,
+        )
+        return int(HTTPStatus.OK), outcome.to_dict()
 
     @staticmethod
     def _parse_json_object(body: bytes) -> dict[str, Any]:

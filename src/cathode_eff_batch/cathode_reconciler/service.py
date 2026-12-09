@@ -9,15 +9,22 @@ from cathode_eff_batch.amp_weight_stepper import AmpWeightStepperService
 from cathode_eff_batch.busbar_shard_agg import BusbarShardAggService
 from cathode_eff_batch.electrolyte_norm import ElectrolyteNormService
 from cathode_eff_batch.refinery_ckpt_db import (
+    ChainConflictError,
+    ChainIncompleteError,
     PolicyVersion,
     RefineryCheckpointDB,
     RollbackResult,
     StalePolicyError,
 )
+from cathode_eff_batch.shift_chain_linker import (
+    DECISION_READY,
+    ChainPreview,
+    ShiftChainLinkerService,
+)
 from cathode_eff_batch.shortcell_quarantine import ShortCellQuarantineService
 from cathode_eff_batch.tankhouse_ingest import CellTelemetry, TankhouseIngestService
 
-from .contracts import AuditSummary, ReconciliationReport, StateSummary
+from .contracts import AuditSummary, ChainAppendOutcome, ReconciliationReport, StateSummary
 
 
 class CathodeReconcilerService:
@@ -30,6 +37,7 @@ class CathodeReconcilerService:
         self.agg = BusbarShardAggService()
         self.stepper = AmpWeightStepperService()
         self.quarantine = ShortCellQuarantineService()
+        self.chains = ShiftChainLinkerService(db=self.db)
 
     def process_batch(
         self,
@@ -147,6 +155,82 @@ class CathodeReconcilerService:
             payload_digest=commit.payload_digest,
         )
 
+    def open_shift_chain(
+        self,
+        *,
+        chain_id: str,
+        shift_id: str,
+        shift_seq: int,
+        expected_banks: tuple[str, ...] | list[str],
+        batch_size: int = 16,
+        policy_version: str | None = None,
+    ) -> ChainPreview:
+        """Open a cross-shift segmented continuation chain for one production shift."""
+        return self.chains.open_chain(
+            chain_id=chain_id,
+            shift_id=shift_id,
+            shift_seq=shift_seq,
+            expected_banks=expected_banks,
+            batch_size=batch_size,
+            policy_version=policy_version,
+        )
+
+    def append_chain_segment(
+        self,
+        *,
+        chain_id: str,
+        segment_id: str,
+        segment_seq: int,
+        busbar_bank: str,
+        raw_samples: Iterable[CellTelemetry | Mapping[str, object]],
+        auto_seal: bool = True,
+    ) -> ChainAppendOutcome:
+        """Append a busbar segment; the system auto-seals and commits once the shift is complete."""
+        append = self.chains.append_segment(
+            chain_id=chain_id,
+            segment_id=segment_id,
+            segment_seq=segment_seq,
+            busbar_bank=busbar_bank,
+            raw_samples=raw_samples,
+        )
+        preview = self.chains.preview_chain(chain_id)
+        commit_report: ReconciliationReport | None = None
+        if auto_seal and preview.decision == DECISION_READY:
+            commit_report = self.seal_shift_chain(chain_id)
+            preview = self.chains.preview_chain(chain_id)
+        return ChainAppendOutcome(append=append, preview=preview, commit_report=commit_report)
+
+    def preview_shift_chain(self, chain_id: str) -> ChainPreview:
+        """Return the early-warning efficiency preview and seal decision for a chain."""
+        return self.chains.preview_chain(chain_id)
+
+    def seal_shift_chain(self, chain_id: str) -> ReconciliationReport:
+        """Seal a complete chain and commit the full-shift-aligned reconciliation once."""
+        preview = self.chains.preview_chain(chain_id)
+        if preview.status == "sealed":
+            raise ChainConflictError(f"Shift chain '{chain_id}' is already sealed")
+        if preview.status == "void":
+            raise ChainConflictError(f"Shift chain '{chain_id}' was voided by a policy change")
+        if preview.decision != DECISION_READY:
+            raise ChainIncompleteError(
+                f"Shift chain '{chain_id}' is incomplete; missing banks: {list(preview.missing_banks)}"
+            )
+        chain_rec = self.chains.get_chain_record(chain_id)
+        records = self.chains.collect_sealed_records(chain_id)
+        report = self.process_batch(
+            batch_id=chain_id,
+            shift_id=chain_rec.shift_id,
+            shift_seq=chain_rec.shift_seq,
+            raw_samples=records,
+            batch_size=chain_rec.batch_size,
+        )
+        self.chains.mark_sealed(chain_id, sealed_batch_id=report.batch_id)
+        return report
+
+    def resume_open_chains(self) -> tuple[str, ...]:
+        """List open chain ids recoverable from the ledger after a restart."""
+        return self.chains.resume_open_chains()
+
     def publish_policy(self, version_id: str, **overrides: float) -> PolicyVersion:
         """Publish a new active policy version in the ledger."""
         return self.db.publish_policy(version_id, **overrides)
@@ -166,12 +250,14 @@ class CathodeReconcilerService:
         ckpt = self.db.load_checkpoint(policy.version_id)
         commits = self.db.list_commits(limit=500)
         counts = Counter(c.commit_status for c in commits)
+        chain_counts = Counter(c.status for c in self.db.list_shift_chains())
         return StateSummary(
             active_policy=policy.to_dict(),
             checkpoint=ckpt.to_dict(),
             lock_rev=state.lock_rev,
             active_shift_seq=state.active_shift_seq,
             commit_counts=dict(sorted(counts.items())),
+            chain_counts=dict(sorted(chain_counts.items())),
         )
 
     def get_audit_summary(self, limit: int = 30) -> AuditSummary:
@@ -180,6 +266,7 @@ class CathodeReconcilerService:
         commits = self.db.list_commits(limit=limit)
         events = self.db.list_quarantine_events(limit=limit)
         retracted = [c.batch_id for c in commits if c.commit_status == "retracted_stale"]
+        voided_chains = [c.chain_id for c in self.db.list_shift_chains(status="void")]
         max_delta = max((c.parity_delta for c in commits), default=0.0)
         return AuditSummary(
             active_policy_version=state.active_policy_version,
@@ -200,4 +287,5 @@ class CathodeReconcilerService:
                 for e in events
             ],
             max_observed_parity_delta=max_delta,
+            voided_chains=voided_chains,
         )

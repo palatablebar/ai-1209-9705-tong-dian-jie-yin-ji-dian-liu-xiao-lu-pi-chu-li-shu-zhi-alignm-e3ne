@@ -14,16 +14,29 @@
 系统采用严格有向无环图（DAG）分层组织，跨模块交互仅通过各子包 `__init__.py`、`contracts.py` 与 `service.py` 暴露的公开接口进行：
 
 1. `tankhouse_ingest`（基础接入层）：校验原始采样字段、标注填充槽位与班次序号、切分微批或母排分片。
-2. `refinery_ckpt_db`（持久化账本层）：基于 SQLite WAL 维护 `policy_versions`、`batch_commits`、`checkpoint_snapshots` 与 `quarantine_events` 四张核心表，支持幂等提交、乐观锁版本冲突检测与回滚冻结。
+2. `refinery_ckpt_db`（持久化账本层）：基于 SQLite WAL 维护 `policy_versions`、`batch_commits`、`checkpoint_snapshots`、`quarantine_events`、`shift_chains` 与 `chain_segments` 六张核心表，支持幂等提交、乐观锁版本冲突检测、回滚冻结与未封口链路作废。
 3. `electrolyte_norm`（特征对齐层，依赖 `tankhouse_ingest`、`refinery_ckpt_db`）：绑定指定参数版本，剔除传感器失效哨兵与超前班次采样，对填充槽位执行全零特征掩码，按参数基线居中缩放电流/槽压/酸铜温度特征。
 4. `busbar_shard_agg`（分片归约层，依赖 `electrolyte_norm`、`refinery_ckpt_db`）：按母排分片统计有效样本的居中一阶/二阶矩，支持多槽段分片摘要的可结合并行合并，在零方差或全空分片下安全退化。
 5. `amp_weight_stepper`（梯度步进层，依赖 `electrolyte_norm`、`refinery_ckpt_db`）：围绕同一锚点权重累积各微批未归一梯度与损失，在宏批边界统一施加样本均值、L2 正则项、梯度范数裁剪与学习率衰减步进。
 6. `shortcell_quarantine`（短路仲裁层，依赖 `electrolyte_norm`、`busbar_shard_agg`、`amp_weight_stepper`、`refinery_ckpt_db`）：依据低槽压与高电流比特征识别短路槽位，核验批间一致性偏差，拦截过期版本批次。
-7. `cathode_reconciler`（对账编排层，依赖上述六层）：串联接入、对齐、直算与分片双路径对账、梯度更新、仲裁与账本持久化提交，并提供版本回滚后的陈旧批次冻结能力。
-8. `amp_bench_suite`（诊断基准层，依赖全部七个业务子包）：提供五态数值等价验证、线性内存/时延压测与边界故障回放。
+7. `shift_chain_linker`（跨班分段续传链路层，依赖 `tankhouse_ingest`、`electrolyte_norm`、`busbar_shard_agg`、`amp_weight_stepper`、`refinery_ckpt_db`）：按班次建立续传链，母排分段乱序送达时按 `sample_id` 去重，持久化分段实现断点接续，增量维护效率预警预览，并由系统裁定整班齐备后的封口时机。
+8. `cathode_reconciler`（对账编排层，依赖上述七层）：串联接入、对齐、直算与分片双路径对账、梯度更新、仲裁与账本持久化提交，并提供版本回滚后的陈旧批次冻结与链路封口编排能力。
+9. `amp_bench_suite`（诊断基准层，依赖全部八个业务子包）：提供五态数值等价验证、链路对齐验证、线性内存/时延压测与边界故障回放。
 
 ## 3. 版本传播与回滚机制
 
 - 每次参数发布在 `refinery_ckpt_db` 递增全局 `lock_rev` 并写入激活版本。
 - 下游服务均显式校验所处理分片或累积器携带的 `policy_version` 是否与当前激活版本一致；禁止跨版本混算或复用陈旧梯度累积状态。
 - 执行回滚时，目标版本之后的规程标记为 `rolled_back`，关联提交记录更新为 `retracted_stale`，并切换激活检查点快照至目标版本最新有效快照。
+- 参数发布（`superseded`）与回滚（`rolled_back`）都会将旧版本上所有**未封口**续传链置为 `void` 作废；作废链路拒绝继续追加分段且永不落账，作废事件写入 `quarantine_events`（`CHAIN-VOID`）供对账审计，回滚结果携带 `voided_chain_ids`。
+
+## 4. 跨班分段续传与断点接续链路
+
+针对"按母排段分批报送、跨轮续传导致效率模型偏离整班基准、逐轮各自结清令重传采样重复放大"的痛点，系统以班次为单位建立续传链（`shift_chains`），分段（`chain_segments`）按母排段陆续送达：
+
+1. **建链锚定**：`open_chain` 绑定创建时的激活规程版本、锚点检查点（权重/偏置/步数/`lock_rev`）与期望母排段集合 `expected_banks`；相同参数的重复建链幂等返回，参数冲突报 `ChainConflictError`。
+2. **样本级去重**：分段落链前按 `sample_id` 与链内已见集合比对，重传样本（同段重放或换段重发）一律丢弃，杜绝逐轮结清造成的重复放大；同 `segment_id` 同载荷重放幂等，同 `segment_id` 异载荷判冲突。
+3. **断点接续**：每个分段的原始记录、摘要与到达顺序即时持久化至 `chain_segments`，服务重启后通过 `resume_open_chains` 发现未封口链路并从账本完整重建内存状态，续传不中断。
+4. **效率预警预览**：分段到达即增量合并各段充分统计量与锚定梯度累积器，输出覆盖率、缺失母排段、有效样本数、均值/标准差与锚点损失等预警指标；预览不触碰账本，绝不提前落账。
+5. **系统裁定封口时机**：当且仅当期望母排段全部送达（`ready_to_seal`）时系统才自动封口；封口时对去重后的全班样本按规范序（与到达顺序无关）重跑分片/参考双路径对账、短路仲裁，并以**当前**激活检查点为锚重算步进后单次落账（`batch_id = chain_id`，天然幂等）。未到齐备即显式封口将被拒绝（`ChainIncompleteError`）。由此"提前发布效率预警"与"等整班齐备再落账"的冲突由系统统一裁定：预警随时可查，落账只在齐备时发生。
+6. **对齐保证**：乱序、重传、整流空槽（padding 零掩码）与超前班次（future window 掩码）下，分段续传链封口结果与整班一次报送的结果数值对齐——分段链与单段链逐位一致，与直算整批偏差不超过 `parity_tol`；链路路径保持 O(N) 时延与内存量级，不劣于现网整批处理。

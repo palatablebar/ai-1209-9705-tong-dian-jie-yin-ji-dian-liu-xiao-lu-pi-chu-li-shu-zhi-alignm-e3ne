@@ -25,6 +25,18 @@ class PolicyNotFoundError(KeyError):
     """Raised when a requested policy version does not exist in the ledger."""
 
 
+class ChainNotFoundError(KeyError):
+    """Raised when a shift chain identifier is unknown to the ledger."""
+
+
+class ChainConflictError(RuntimeError):
+    """Raised when a chain or segment mutation violates idempotency or lifecycle state."""
+
+
+class ChainIncompleteError(RuntimeError):
+    """Raised when sealing is attempted before all expected busbar banks reported."""
+
+
 @dataclass(frozen=True)
 class PolicyVersion:
     """Versioned electrolyte normalization, stepper, and short-cell arbitration policy."""
@@ -129,3 +141,47 @@ class RollbackResult:
     frozen_batch_ids: tuple[str, ...]
     restored_snapshot: CheckpointSnapshot
     new_lock_rev: int
+    voided_chain_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ShiftChainRecord:
+    """Persisted cross-shift segmented continuation chain header."""
+
+    chain_id: str
+    shift_id: str
+    shift_seq: int
+    policy_version: str
+    status: str
+    expected_banks: tuple[str, ...]
+    batch_size: int
+    anchor_snapshot_id: int
+    anchor_step: int
+    anchor_lock_rev: int
+    anchor_weights: tuple[float, ...]
+    anchor_bias: float
+    sealed_batch_id: str | None
+    created_at: str
+    updated_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize chain header to dictionary."""
+        data = asdict(self)
+        data["expected_banks"] = list(self.expected_banks)
+        data["anchor_weights"] = list(self.anchor_weights)
+        return data
+
+
+@dataclass(frozen=True)
+class ChainSegmentRecord:
+    """Persisted segment of a shift continuation chain (breakpoint-resume unit)."""
+
+    chain_id: str
+    segment_id: str
+    segment_seq: int
+    busbar_bank: str
+    payload_digest: str
+    record_count: int
+    dropped_count: int
+    records_json: str
+    created_at: str

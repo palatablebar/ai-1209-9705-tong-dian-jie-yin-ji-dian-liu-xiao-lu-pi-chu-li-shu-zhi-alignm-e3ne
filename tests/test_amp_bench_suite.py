@@ -60,6 +60,43 @@ class TestAmpBenchSuite(unittest.TestCase):
         self.assertTrue(all(report.scenarios.values()))
         self.assertIn("fault-v2-01", report.details["retracted_after_rollback"])
 
+    def test_shift_chain_alignment_bit_identical_across_arrival_orders(self) -> None:
+        rows = generate_tankhouse_batch(
+            40, seed=15, shift_seq=3, include_padding=3, include_sentinels=2
+        )
+        report = self.suite.verify_shift_chain_alignment(rows, batch_size=5, seed=15)
+        self.assertTrue(report.passed)
+        self.assertEqual(report.chain_weight_diff, 0.0)
+        self.assertEqual(report.chain_stats_diff, 0.0)
+        self.assertLessEqual(report.direct_weight_diff, 1e-9)
+        self.assertLessEqual(report.direct_stats_diff, 1e-9)
+        self.assertEqual(report.valid_count, 40)
+        self.assertGreater(report.dedup_dropped, 0)
+
+    def test_linear_bench_reports_chain_path_metrics(self) -> None:
+        report = self.suite.run_linear_bench(items=300, batch_size=30)
+        self.assertTrue(report.chain_linear_ok)
+        self.assertGreater(report.chain_elapsed_ms, 0.0)
+        self.assertGreater(report.chain_peak_kib, 0.0)
+        self.assertLessEqual(report.chain_alignment_max_diff, 1e-9)
+        payload = report.to_dict()
+        for key in (
+            "chain_elapsed_ms", "chain_peak_kib", "chain_scale_ratio",
+            "chain_linear_ok", "chain_alignment_max_diff",
+        ):
+            self.assertIn(key, payload)
+
+    def test_fault_replay_covers_chain_scenarios(self) -> None:
+        report = self.suite.run_fault_replay(seed=91)
+        for key in (
+            "chain_out_of_order_alignment",
+            "rollback_voids_unsealed_chains",
+            "breakpoint_resume_alignment",
+        ):
+            self.assertIn(key, report.scenarios)
+            self.assertTrue(report.scenarios[key], msg=f"scenario {key} failed")
+        self.assertIn("CHAIN-NEW", report.details["voided_chain_ids"])
+
     def test_generate_tankhouse_batch_injects_exact_counts(self) -> None:
         rows = generate_tankhouse_batch(
             15,

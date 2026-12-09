@@ -116,6 +116,111 @@ class TestCliHttpApi(unittest.TestCase):
             parsed = json.loads(buf.getvalue())
             self.assertIsInstance(parsed, dict)
 
+    def test_shift_chain_http_flow_with_auto_seal(self) -> None:
+        rows = [r.to_dict() for r in generate_tankhouse_batch(12, seed=31, shift_seq=4)]
+        banks = sorted({r["busbar_bank"] for r in rows})
+        open_body = json.dumps(
+            {
+                "chain_id": "CHAIN-HTTP-1",
+                "shift_id": "SHIFT-4",
+                "shift_seq": 4,
+                "expected_banks": banks,
+                "batch_size": 4,
+            }
+        ).encode("utf-8")
+        code, opened = self.app.dispatch("POST", "/api/v1/cathode/chains", open_body)
+        self.assertEqual(code, 200)
+        self.assertEqual(opened["status"], "open")
+        self.assertEqual(opened["decision"], "pending")
+
+        by_bank: dict[str, list] = {}
+        for row in rows:
+            by_bank.setdefault(row["busbar_bank"], []).append(row)
+
+        last = None
+        for idx, bank in enumerate(banks):
+            seg_body = json.dumps(
+                {
+                    "segment_id": f"SEG-{idx}",
+                    "segment_seq": idx,
+                    "busbar_bank": bank,
+                    "samples": by_bank[bank],
+                }
+            ).encode("utf-8")
+            code, last = self.app.dispatch(
+                "POST", f"/api/v1/cathode/chains/CHAIN-HTTP-1/segments", seg_body
+            )
+            self.assertEqual(code, 200)
+        self.assertIsNotNone(last)
+        self.assertIsNotNone(last["commit_report"])
+        self.assertEqual(last["preview"]["status"], "sealed")
+        self.assertEqual(last["commit_report"]["valid_count"], 12)
+
+        code, preview = self.app.dispatch("GET", "/api/v1/cathode/chains/CHAIN-HTTP-1")
+        self.assertEqual(code, 200)
+        self.assertEqual(preview["decision"], "sealed")
+
+        # Sealed chain rejects further segments with 409.
+        extra = json.dumps(
+            {"segment_id": "SEG-X", "segment_seq": 99, "busbar_bank": banks[0], "samples": []}
+        ).encode("utf-8")
+        code, err = self.app.dispatch("POST", "/api/v1/cathode/chains/CHAIN-HTTP-1/segments", extra)
+        self.assertEqual(code, 409)
+
+    def test_shift_chain_seal_incomplete_returns_conflict(self) -> None:
+        open_body = json.dumps(
+            {
+                "chain_id": "CHAIN-HTTP-2",
+                "shift_id": "SHIFT-5",
+                "shift_seq": 5,
+                "expected_banks": ["BANK-A", "BANK-B"],
+            }
+        ).encode("utf-8")
+        self.assertEqual(self.app.dispatch("POST", "/api/v1/cathode/chains", open_body)[0], 200)
+        rows = [r.to_dict() for r in generate_tankhouse_batch(4, seed=32, shift_seq=5)]
+        seg_body = json.dumps(
+            {"segment_id": "S0", "segment_seq": 0, "busbar_bank": "BANK-A", "samples": rows}
+        ).encode("utf-8")
+        code, res = self.app.dispatch("POST", "/api/v1/cathode/chains/CHAIN-HTTP-2/segments", seg_body)
+        self.assertEqual(code, 200)
+        self.assertIsNone(res["commit_report"])
+        self.assertEqual(res["preview"]["decision"], "pending")
+
+        code, err = self.app.dispatch("POST", "/api/v1/cathode/chains/CHAIN-HTTP-2/seal", b"{}")
+        self.assertEqual(code, 409)
+
+        code, err = self.app.dispatch("GET", "/api/v1/cathode/chains/CHAIN-UNKNOWN")
+        self.assertEqual(code, 404)
+
+    def test_shift_chain_segment_replay_is_idempotent_over_http(self) -> None:
+        open_body = json.dumps(
+            {
+                "chain_id": "CHAIN-HTTP-3",
+                "shift_id": "SHIFT-6",
+                "shift_seq": 6,
+                "expected_banks": ["BANK-A", "BANK-B"],
+            }
+        ).encode("utf-8")
+        self.app.dispatch("POST", "/api/v1/cathode/chains", open_body)
+        rows = [r.to_dict() for r in generate_tankhouse_batch(4, seed=33, shift_seq=6)]
+        seg_body = json.dumps(
+            {"segment_id": "S0", "segment_seq": 0, "busbar_bank": "BANK-A", "samples": rows}
+        ).encode("utf-8")
+        code1, res1 = self.app.dispatch("POST", "/api/v1/cathode/chains/CHAIN-HTTP-3/segments", seg_body)
+        code2, res2 = self.app.dispatch("POST", "/api/v1/cathode/chains/CHAIN-HTTP-3/segments", seg_body)
+        self.assertEqual((code1, code2), (200, 200))
+        self.assertFalse(res1["append"]["idempotent_replay"])
+        self.assertTrue(res2["append"]["idempotent_replay"])
+
+        other_rows = [r.to_dict() for r in generate_tankhouse_batch(4, seed=34, shift_seq=6)]
+        conflict_body = json.dumps(
+            {"segment_id": "S0", "segment_seq": 0, "busbar_bank": "BANK-A", "samples": other_rows}
+        ).encode("utf-8")
+        code, err = self.app.dispatch(
+            "POST", "/api/v1/cathode/chains/CHAIN-HTTP-3/segments", conflict_body
+        )
+        self.assertEqual(code, 409)
+
 
 if __name__ == "__main__":
     unittest.main()

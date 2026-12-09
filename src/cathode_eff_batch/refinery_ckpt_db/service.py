@@ -12,6 +12,9 @@ from .contracts import (
     DEFAULT_BIAS,
     DEFAULT_WEIGHTS,
     BatchCommitRecord,
+    ChainConflictError,
+    ChainNotFoundError,
+    ChainSegmentRecord,
     CheckpointSnapshot,
     IdempotencyConflictError,
     LedgerState,
@@ -20,6 +23,7 @@ from .contracts import (
     PolicyVersion,
     QuarantineEventRecord,
     RollbackResult,
+    ShiftChainRecord,
     StalePolicyError,
 )
 
@@ -54,6 +58,21 @@ _SCHEMA_SQL = (
     "CREATE TABLE IF NOT EXISTS ledger_state ("
     "id INTEGER PRIMARY KEY CHECK (id = 1), active_policy_version TEXT NOT NULL,"
     "lock_rev INTEGER NOT NULL, active_shift_seq INTEGER NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS shift_chains ("
+    "chain_id TEXT PRIMARY KEY, shift_id TEXT NOT NULL, shift_seq INTEGER NOT NULL,"
+    "policy_version TEXT NOT NULL, status TEXT NOT NULL,"
+    "expected_banks_json TEXT NOT NULL, batch_size INTEGER NOT NULL,"
+    "anchor_snapshot_id INTEGER NOT NULL, anchor_step INTEGER NOT NULL,"
+    "anchor_lock_rev INTEGER NOT NULL, anchor_weights_json TEXT NOT NULL,"
+    "anchor_bias REAL NOT NULL, sealed_batch_id TEXT,"
+    "created_at TEXT NOT NULL, updated_at TEXT NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS chain_segments ("
+    "chain_id TEXT NOT NULL REFERENCES shift_chains(chain_id),"
+    "segment_id TEXT NOT NULL, segment_seq INTEGER NOT NULL,"
+    "busbar_bank TEXT NOT NULL, payload_digest TEXT NOT NULL,"
+    "record_count INTEGER NOT NULL, dropped_count INTEGER NOT NULL,"
+    "records_json TEXT NOT NULL, created_at TEXT NOT NULL,"
+    "PRIMARY KEY (chain_id, segment_id));"
 )
 _INSERT_POLICY_SQL = (
     "INSERT INTO policy_versions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
@@ -65,6 +84,17 @@ _INSERT_CKPT_SQL = (
 _INSERT_QEVENT_SQL = (
     "INSERT INTO quarantine_events (batch_id,cell_id,policy_version,reason,"
     "measured_voltage_mv,amp_ratio,created_at) VALUES (?,?,?,?,?,?,?)"
+)
+_INSERT_CHAIN_SQL = (
+    "INSERT INTO shift_chains (chain_id,shift_id,shift_seq,policy_version,status,"
+    "expected_banks_json,batch_size,anchor_snapshot_id,anchor_step,anchor_lock_rev,"
+    "anchor_weights_json,anchor_bias,sealed_batch_id,created_at,updated_at) "
+    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+)
+_INSERT_SEGMENT_SQL = (
+    "INSERT INTO chain_segments (chain_id,segment_id,segment_seq,busbar_bank,"
+    "payload_digest,record_count,dropped_count,records_json,created_at) "
+    "VALUES (?,?,?,?,?,?,?,?,?)"
 )
 
 
@@ -156,6 +186,10 @@ class RefineryCheckpointDB:
             now = _utc_now()
             next_seq = int(self._conn.execute("SELECT COALESCE(MAX(seq_no), 0) AS mx FROM policy_versions").fetchone()["mx"]) + 1
             active_ckpt = self.load_checkpoint()
+            superseded = tuple(
+                r["version_id"]
+                for r in self._conn.execute("SELECT version_id FROM policy_versions WHERE status = 'active'").fetchall()
+            )
             self._conn.execute("UPDATE policy_versions SET status = 'superseded' WHERE status = 'active'")
             self._conn.execute(
                 _INSERT_POLICY_SQL,
@@ -172,6 +206,7 @@ class RefineryCheckpointDB:
                  active_ckpt.bias, f"policy-fork:{version_id}", new_rev, now),
             )
             self._conn.execute("UPDATE ledger_state SET active_policy_version = ?, lock_rev = ? WHERE id = 1", (version_id, new_rev))
+            self._void_open_shift_chains_locked(superseded, f"policy_superseded_by:{version_id}", now)
             self._conn.commit()
             return self.get_policy(version_id)
 
@@ -277,8 +312,16 @@ class RefineryCheckpointDB:
             new_rev = self.get_ledger_state().lock_rev + 1
             self._conn.execute("UPDATE ledger_state SET active_policy_version = ?, lock_rev = ? WHERE id = 1", (target_version, new_rev))
             self._conn.execute(_INSERT_QEVENT_SQL, ("ROLLBACK", "POLICY-ROLLBACK", target_version, reason, 0.0, 0.0, _utc_now()))
+            voided_chain_ids = self._void_open_shift_chains_locked(rolled_back, f"rollback:{reason}", _utc_now())
             self._conn.commit()
-            return RollbackResult(target_version, rolled_back, tuple(frozen_ids), self.load_checkpoint(target_version), new_rev)
+            return RollbackResult(
+                target_version,
+                rolled_back,
+                tuple(frozen_ids),
+                self.load_checkpoint(target_version),
+                new_rev,
+                voided_chain_ids,
+            )
 
     def retract_late_batch(self, batch_id: str, reason: str = "late_batch_retraction") -> int:
         """Mark a late or corrupted batch as retracted_stale and advance lock revision."""
@@ -292,6 +335,188 @@ class RefineryCheckpointDB:
             self._conn.execute(_INSERT_QEVENT_SQL, (batch_id, "BATCH-RETRACT", row["policy_version"], reason, 0.0, 0.0, _utc_now()))
             self._conn.commit()
             return new_rev
+
+    def create_shift_chain(
+        self,
+        *,
+        chain_id: str,
+        shift_id: str,
+        shift_seq: int,
+        policy_version: str,
+        expected_banks: tuple[str, ...],
+        batch_size: int,
+        anchor_snapshot_id: int,
+        anchor_step: int,
+        anchor_lock_rev: int,
+        anchor_weights: tuple[float, ...],
+        anchor_bias: float,
+    ) -> tuple[ShiftChainRecord, bool]:
+        """Create a shift continuation chain header; idempotent on identical parameters."""
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT * FROM shift_chains WHERE chain_id = ?", (chain_id,)
+            ).fetchone()
+            if existing is not None:
+                rec = self._row_to_chain(existing)
+                if (
+                    rec.shift_id != shift_id
+                    or rec.shift_seq != shift_seq
+                    or rec.policy_version != policy_version
+                    or rec.expected_banks != tuple(expected_banks)
+                    or rec.batch_size != batch_size
+                ):
+                    raise ChainConflictError(
+                        f"Shift chain '{chain_id}' already exists with different parameters"
+                    )
+                return rec, False
+            now = _utc_now()
+            self._conn.execute(
+                _INSERT_CHAIN_SQL,
+                (
+                    chain_id, shift_id, shift_seq, policy_version, "open",
+                    json.dumps(list(expected_banks)), batch_size, anchor_snapshot_id,
+                    anchor_step, anchor_lock_rev, json.dumps(list(anchor_weights)),
+                    anchor_bias, None, now, now,
+                ),
+            )
+            self._conn.commit()
+            return self.get_shift_chain(chain_id), True
+
+    def get_shift_chain(self, chain_id: str) -> ShiftChainRecord:
+        """Load a shift chain header or raise ChainNotFoundError."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM shift_chains WHERE chain_id = ?", (chain_id,)
+            ).fetchone()
+            if row is None:
+                raise ChainNotFoundError(f"Unknown shift chain: {chain_id}")
+            return self._row_to_chain(row)
+
+    def list_shift_chains(self, status: str | None = None) -> list[ShiftChainRecord]:
+        """List shift chains, optionally filtered by lifecycle status."""
+        with self._lock:
+            if status is None:
+                rows = self._conn.execute("SELECT * FROM shift_chains ORDER BY created_at ASC, chain_id ASC").fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM shift_chains WHERE status = ? ORDER BY created_at ASC, chain_id ASC",
+                    (status,),
+                ).fetchall()
+            return [self._row_to_chain(r) for r in rows]
+
+    def insert_chain_segment(
+        self,
+        *,
+        chain_id: str,
+        segment_id: str,
+        segment_seq: int,
+        busbar_bank: str,
+        payload_digest: str,
+        records_json: str,
+        record_count: int,
+        dropped_count: int,
+    ) -> bool:
+        """Persist a chain segment; returns False for idempotent replay, raises on conflict."""
+        with self._lock:
+            chain = self.get_shift_chain(chain_id)
+            if chain.status != "open":
+                raise ChainConflictError(
+                    f"Cannot append segment to shift chain '{chain_id}' with status '{chain.status}'"
+                )
+            existing = self._conn.execute(
+                "SELECT * FROM chain_segments WHERE chain_id = ? AND segment_id = ?",
+                (chain_id, segment_id),
+            ).fetchone()
+            if existing is not None:
+                if existing["payload_digest"] != payload_digest:
+                    raise ChainConflictError(
+                        f"Segment '{segment_id}' of chain '{chain_id}' replayed with different payload"
+                    )
+                return False
+            now = _utc_now()
+            self._conn.execute(
+                _INSERT_SEGMENT_SQL,
+                (chain_id, segment_id, segment_seq, busbar_bank, payload_digest,
+                 record_count, dropped_count, records_json, now),
+            )
+            self._conn.execute(
+                "UPDATE shift_chains SET updated_at = ? WHERE chain_id = ?", (now, chain_id)
+            )
+            self._conn.commit()
+            return True
+
+    def list_chain_segments(self, chain_id: str) -> list[ChainSegmentRecord]:
+        """Return persisted segments of a chain in canonical (seq, id) order."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM chain_segments WHERE chain_id = ? ORDER BY segment_seq ASC, segment_id ASC",
+                (chain_id,),
+            ).fetchall()
+            return [
+                ChainSegmentRecord(
+                    r["chain_id"], r["segment_id"], int(r["segment_seq"]), r["busbar_bank"],
+                    r["payload_digest"], int(r["record_count"]), int(r["dropped_count"]),
+                    r["records_json"], r["created_at"],
+                )
+                for r in rows
+            ]
+
+    def set_shift_chain_status(
+        self,
+        chain_id: str,
+        status: str,
+        *,
+        sealed_batch_id: str | None = None,
+    ) -> ShiftChainRecord:
+        """Transition an open chain to a terminal status ('sealed' or 'void')."""
+        if status not in ("sealed", "void"):
+            raise ValueError(f"Unsupported terminal chain status: {status}")
+        with self._lock:
+            chain = self.get_shift_chain(chain_id)
+            if chain.status != "open":
+                raise ChainConflictError(
+                    f"Shift chain '{chain_id}' already terminal with status '{chain.status}'"
+                )
+            self._conn.execute(
+                "UPDATE shift_chains SET status = ?, sealed_batch_id = ?, updated_at = ? WHERE chain_id = ?",
+                (status, sealed_batch_id, _utc_now(), chain_id),
+            )
+            self._conn.commit()
+            return self.get_shift_chain(chain_id)
+
+    def void_open_shift_chains(self, policy_versions: Iterable[str], reason: str) -> tuple[str, ...]:
+        """Void every open chain bound to one of the given policy versions."""
+        with self._lock:
+            voided = self._void_open_shift_chains_locked(tuple(policy_versions), reason, _utc_now())
+            self._conn.commit()
+            return voided
+
+    def _void_open_shift_chains_locked(
+        self,
+        policy_versions: tuple[str, ...],
+        reason: str,
+        now: str,
+    ) -> tuple[str, ...]:
+        """Void open chains of the given versions; caller must hold the lock and commit."""
+        if not policy_versions:
+            return ()
+        ph = ",".join("?" for _ in policy_versions)
+        rows = self._conn.execute(
+            f"SELECT chain_id, policy_version FROM shift_chains WHERE status = 'open' AND policy_version IN ({ph})",
+            policy_versions,
+        ).fetchall()
+        if not rows:
+            return ()
+        self._conn.execute(
+            f"UPDATE shift_chains SET status = 'void', updated_at = ? WHERE status = 'open' AND policy_version IN ({ph})",
+            (now, *policy_versions),
+        )
+        for row in rows:
+            self._conn.execute(
+                _INSERT_QEVENT_SQL,
+                (row["chain_id"], "CHAIN-VOID", row["policy_version"], reason, 0.0, 0.0, now),
+            )
+        return tuple(r["chain_id"] for r in rows)
 
     def list_commits(self, limit: int = 50) -> list[BatchCommitRecord]:
         """Return recent batch commits ordered newest first."""
@@ -308,6 +533,16 @@ class RefineryCheckpointDB:
                                       r["reason"], float(r["measured_voltage_mv"]), float(r["amp_ratio"]), r["created_at"])
                 for r in rows
             ]
+
+    @staticmethod
+    def _row_to_chain(row: sqlite3.Row) -> ShiftChainRecord:
+        return ShiftChainRecord(
+            row["chain_id"], row["shift_id"], int(row["shift_seq"]), row["policy_version"],
+            row["status"], tuple(json.loads(row["expected_banks_json"])), int(row["batch_size"]),
+            int(row["anchor_snapshot_id"]), int(row["anchor_step"]), int(row["anchor_lock_rev"]),
+            tuple(float(v) for v in json.loads(row["anchor_weights_json"])), float(row["anchor_bias"]),
+            row["sealed_batch_id"], row["created_at"], row["updated_at"],
+        )
 
     @staticmethod
     def _row_to_policy(row: sqlite3.Row) -> PolicyVersion:
